@@ -176,7 +176,13 @@ function startTikTok() {
   tiktok.on(CHAT_EVENT, (data) => {
     const u0 = data.user || data;
     const user = u0.uniqueId || u0.displayId || data.uniqueId || u0.nickname || '';
-    const comment = String(data.comment || '').trim();
+    // Newer versions of the TikTok library name the message text differently, so check each name
+    const rawText = [data.comment, data.content, data.message, data.text].find((t) => typeof t === 'string' && t.length > 0);
+    const comment = String(rawText || '').trim();
+    if (DEBUG_ROLES && !globalThis.__keysLogged) {
+      globalThis.__keysLogged = true;
+      console.log('Chat event fields:', Object.keys(data).join(','));
+    }
     const level = roleLevel(data);
     const name = String(user || '').toLowerCase();
 
@@ -219,7 +225,7 @@ function startTikTok() {
 
     if (user) recentCommenters.set(name, Date.now());
     note('sent to the games: "' + comment.slice(0, 30) + '"');
-    broadcast({ user: user, comment: data.comment, level: level });
+    broadcast({ user: user, comment: comment, level: level });
   });
 
   tiktok.on('disconnected', () => {
