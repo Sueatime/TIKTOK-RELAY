@@ -189,6 +189,8 @@ function startTikTok() {
         '| badges:', safeJson(u0.badges || u0.userBadges || data.userBadges).slice(0, 200));
     }
 
+    const note = (m) => { if (DEBUG_ROLES) console.log('   ->', m, '| games connected:', wss.clients.size); };
+
     // While a vote is open, only the numbers 1 to 6 count, and guesses are paused
     if (voteOpen()) {
       if (/^[1-6]$/.test(comment) && name && level >= (LEVEL[live.vote_who] || 0)) {
@@ -197,15 +199,26 @@ function startTikTok() {
         if (!voted.has(name) && idx < (live.options || []).length) {
           voted.add(name);
           addVote(idx);
+          note('vote counted for card ' + comment);
+        } else {
+          note('vote ignored (already voted, or no such card)');
         }
+      } else if (/^[1-6]$/.test(comment)) {
+        note('vote blocked: only "' + (live.vote_who || 'all') + '" can vote');
+      } else {
+        note('dropped: a vote is open, guesses are paused');
       }
       return;
     }
 
     // Who can play
-    if (level < (LEVEL[live.play_who] || 0)) return;
+    if (level < (LEVEL[live.play_who] || 0)) {
+      note('dropped: only "' + (live.play_who || 'all') + '" can play (viewer level ' + level + ')');
+      return;
+    }
 
     if (user) recentCommenters.set(name, Date.now());
+    note('sent to the games: "' + comment.slice(0, 30) + '"');
     broadcast({ user: user, comment: data.comment, level: level });
   });
 
