@@ -52,6 +52,7 @@ function voteOpen() {
   return !!live.vote_ends_at && new Date(live.vote_ends_at).getTime() > Date.now();
 }
 
+function d0(v) { return v === undefined ? '-' : String(v); }
 function safeJson(v) {
   try { return JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? x.toString() : x)) || ''; } catch (e) { return ''; }
 }
@@ -62,7 +63,9 @@ function roleLevel(d) {
   const text = (safeJson(u.badges) + safeJson(u.userBadges) + safeJson(d.userBadges) + safeJson(u.badgeList)).toLowerCase();
   const isMod = !!(u.isModerator || d.isModerator || /moderator/.test(text));
   const isSub = !!(u.isSubscriber || d.isSubscriber || u.isSubscribed || /subscri/.test(text));
-  const isFan = !!(u.isFanClub || d.isFanClub || /fans?[_ ]?club|fansclub/.test(text));
+  const fc = u.fansClub && (u.fansClub.data || u.fansClub);
+  const fanLevel = Number(fc && (fc.level || fc.clubLevel)) || 0;
+  const isFan = !!(u.isFanClub || d.isFanClub || fanLevel > 0 || /fans?[_ ]?club|fansclub/.test(text));
   const fr = Number(u.followRole !== undefined ? u.followRole : d.followRole) || 0;
   const fi = Number(u.followInfo && u.followInfo.followStatus) || 0;
   const isFollower = !!(u.isFollower || d.isFollower || fr >= 1 || fi >= 1);
@@ -171,14 +174,19 @@ function startTikTok() {
     });
 
   tiktok.on(CHAT_EVENT, (data) => {
-    const user = data.user ? data.user.uniqueId : data.uniqueId;
+    const u0 = data.user || data;
+    const user = u0.uniqueId || u0.displayId || data.uniqueId || u0.nickname || '';
     const comment = String(data.comment || '').trim();
     const level = roleLevel(data);
     const name = String(user || '').toLowerCase();
 
     if (DEBUG_ROLES) {
-      const u = data.user || data;
-      console.log('Chat from', name, '| level', level, '| fields:', Object.keys(u).slice(0, 40).join(','), '| followRole:', u.followRole, '| followInfo:', safeJson(u.followInfo), '| badges:', safeJson(u.badges || u.userBadges).slice(0, 300));
+      console.log('Chat from', name || '(no name)', '| level', level,
+        '| event: isModerator=' + d0(data.isModerator) + ' isSubscriber=' + d0(data.isSubscriber) + ' followRole=' + d0(data.followRole) + ' topGifterRank=' + d0(data.topGifterRank),
+        '| followInfo:', safeJson(u0.followInfo),
+        '| fansClub:', safeJson(u0.fansClub).slice(0, 200),
+        '| userAttr:', safeJson(u0.userAttr).slice(0, 120),
+        '| badges:', safeJson(u0.badges || u0.userBadges || data.userBadges).slice(0, 200));
     }
 
     // While a vote is open, only the numbers 1 to 6 count, and guesses are paused
