@@ -15,6 +15,87 @@ const RECENT_MS = 30 * 60 * 1000; // viewer must have commented in the last 30 m
 const MAX_POINTS = 1000;          // safety check only, not a scoring cap
 const recentCommenters = new Map(); // viewer name -> time of last comment
 
+// ---------- Live stream controls (read from the live_state table) ----------
+const DEBUG_ROLES = process.env.DEBUG_ROLES === '1'; // set to 1 on Render to see viewer roles in the logs
+const LEVEL = { all: 0, follow: 1, fan: 2, sub: 3, mod: 4 }; // who can play / vote
+const ALL_GAMES = ['Color Shuffle','Color Spell','Emoji Words','Guess the Country','Guess the Picture','Icon Spell','Letter Order','Number Code','Secret Word','Spot the Difference','Survey Says','Word Between','Word Blur','Word Border','Word Chain','Word Clues','Word Compare','Word Counts','Word Gap','Word Graph','Word Jumble','Word Overlap','Word Pixels','Word Related','Word Search','Word Shift','Word Symbol','Word Tangle','Word Thread','Word Trail','Word Trick'];
+const SB_HEADERS = { 'Content-Type': 'application/json', apikey: SUPABASE_SECRET_KEY };
+
+let live = { play_who: 'all', vote_who: 'all', options: [], votes: [0, 0, 0, 0, 0, 0], vote_ends_at: null, next_vote_at: null, vote_secs: 35, game: null };
+let voteSession = '';
+const voted = new Set();
+let queue = Promise.resolve();
+
+async function refreshLive() {
+  if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
+  try {
+    const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1&select=*', { headers: SB_HEADERS });
+    if (!r.ok) return;
+    const rows = await r.json();
+    if (rows && rows[0]) live = rows[0];
+  } catch (e) {}
+}
+setInterval(refreshLive, 2000);
+refreshLive();
+
+async function patchLive(p) {
+  p.updated_at = new Date().toISOString();
+  const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1', {
+    method: 'PATCH',
+    headers: Object.assign({ Prefer: 'return=minimal' }, SB_HEADERS),
+    body: JSON.stringify(p),
+  });
+  if (!r.ok) console.log('Live update failed:', r.status, await r.text());
+}
+
+function voteOpen() {
+  return !!live.vote_ends_at && new Date(live.vote_ends_at).getTime() > Date.now();
+}
+
+function safeJson(v) {
+  try { return JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? x.toString() : x)) || ''; } catch (e) { return ''; }
+}
+
+// 0 = regular viewer, 1 = follower, 2 = fan club member, 3 = subscriber, 4 = moderator
+function roleLevel(d) {
+  const u = d.user || d;
+  const text = (safeJson(u.badges) + safeJson(u.userBadges) + safeJson(d.userBadges) + safeJson(u.badgeList)).toLowerCase();
+  const isMod = !!(u.isModerator || d.isModerator || /moderator/.test(text));
+  const isSub = !!(u.isSubscriber || d.isSubscriber || u.isSubscribed || /subscri/.test(text));
+  const isFan = !!(u.isFanClub || d.isFanClub || /fans?[_ ]?club|fansclub/.test(text));
+  const fr = Number(u.followRole !== undefined ? u.followRole : d.followRole) || 0;
+  const fi = Number(u.followInfo && u.followInfo.followStatus) || 0;
+  const isFollower = !!(u.isFollower || d.isFollower || fr >= 1 || fi >= 1);
+  return isMod ? 4 : isSub ? 3 : isFan ? 2 : isFollower ? 1 : 0;
+}
+
+// Add one chat vote (one at a time, so two votes never overwrite each other)
+function addVote(idx) {
+  queue = queue.then(async () => {
+    await refreshLive();
+    if (!voteOpen()) return;
+    const votes = Array.isArray(live.votes) ? live.votes.slice() : [0, 0, 0, 0, 0, 0];
+    votes[idx] = (Number(votes[idx]) || 0) + 1;
+    await patchLive({ votes: votes });
+    live.votes = votes;
+  }).catch((e) => console.log('Vote error:', e.message));
+}
+
+// A viewer won a round: if a vote is due, open it
+async function onRoundWin() {
+  await refreshLive();
+  if (live.vote_ends_at) return; // a vote is already open
+  const due = live.next_vote_at && new Date(live.next_vote_at).getTime() <= Date.now();
+  if (!due) return;
+  const names = ALL_GAMES.filter((n) => n !== live.game).sort(() => Math.random() - 0.5).slice(0, 6);
+  await patchLive({
+    options: names,
+    votes: [0, 0, 0, 0, 0, 0],
+    vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
+    log: 'Vote opened after a round was won',
+  });
+}
+
 // Simple page so the host (and you) can check the relay is awake
 const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain' });
@@ -74,6 +155,7 @@ wss.on('connection', (ws) => {
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
 
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
+    if (m.win === true) onRoundWin().catch((e) => console.log('Vote open error:', e.message));
     saveScore(user, game, points, m.win === true).catch((e) => console.log('Save error:', e.message));
   });
 });
@@ -90,8 +172,33 @@ function startTikTok() {
 
   tiktok.on(CHAT_EVENT, (data) => {
     const user = data.user ? data.user.uniqueId : data.uniqueId;
-    if (user) recentCommenters.set(String(user).toLowerCase(), Date.now());
-    broadcast({ user: user, comment: data.comment });
+    const comment = String(data.comment || '').trim();
+    const level = roleLevel(data);
+    const name = String(user || '').toLowerCase();
+
+    if (DEBUG_ROLES) {
+      const u = data.user || data;
+      console.log('Chat from', name, '| level', level, '| fields:', Object.keys(u).slice(0, 40).join(','), '| followRole:', u.followRole, '| followInfo:', safeJson(u.followInfo), '| badges:', safeJson(u.badges || u.userBadges).slice(0, 300));
+    }
+
+    // While a vote is open, only the numbers 1 to 6 count, and guesses are paused
+    if (voteOpen()) {
+      if (/^[1-6]$/.test(comment) && name && level >= (LEVEL[live.vote_who] || 0)) {
+        if (voteSession !== live.vote_ends_at) { voteSession = live.vote_ends_at; voted.clear(); }
+        const idx = Number(comment) - 1;
+        if (!voted.has(name) && idx < (live.options || []).length) {
+          voted.add(name);
+          addVote(idx);
+        }
+      }
+      return;
+    }
+
+    // Who can play
+    if (level < (LEVEL[live.play_who] || 0)) return;
+
+    if (user) recentCommenters.set(name, Date.now());
+    broadcast({ user: user, comment: data.comment, level: level });
   });
 
   tiktok.on('disconnected', () => {
