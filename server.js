@@ -21,35 +21,145 @@ const LEVEL = { all: 0, follow: 1, fan: 2, sub: 3, mod: 4 }; // who can play / v
 const ALL_GAMES = ['Color Shuffle', 'Color Spell', 'Emoji Words', 'Guess the Country', 'Guess the Picture', 'Icon Spell', 'Letter Order', 'Number Code', 'Secret Word', 'Spot the Difference', 'Survey Says', 'Word Between', 'Word Blur', 'Word Border', 'Word Chain', 'Word Clues', 'Word Compare', 'Word Counts', 'Word Gap', 'Word Graph', 'Word Jumble', 'Word Overlap', 'Word Pixels', 'Word Related', 'Word Search', 'Word Shift', 'Word Symbol', 'Word Tangle', 'Word Thread', 'Word Trail', 'Word Trick'];
 const SB_HEADERS = { 'Content-Type': 'application/json', apikey: SUPABASE_SECRET_KEY };
 
-let live = { play_who: 'all', vote_who: 'all', options: [], votes: [0, 0, 0, 0, 0, 0, 0, 0], vote_ends_at: null, next_vote_at: null, vote_secs: 35, game: null };
-let voteSession = '';
-const voted = new Set();
-let queue = Promise.resolve();
+const CHECK_MS = 1000;        // how often the relay reads the state and saves the vote totals
+const GRACE_MS = 1500;        // late chat messages still count for this long after the timer ends
+const BACKUP_OPEN_MS = 12000; // after a win, open a due vote if the stream page has not done it
+
+let live = { play_who: 'all', vote_who: 'all', options: [], votes: [], vote_ends_at: null, next_vote_at: null, vote_secs: 35, interval_min: 20, game: null, round: 0 };
+let ballot = null; // the open vote, counted here in memory
+
+// All work on live_state runs one step at a time, so reads and writes never overlap
+let chain = Promise.resolve();
+function serial(fn) {
+  chain = chain.then(fn).catch((e) => console.log('Vote error:', e.message));
+  return chain;
+}
+
+function eight(a) {
+  return Array.from({ length: 8 }, (_, i) => Number(a && a[i]) || 0);
+}
+
+// Keep the in-memory vote in step with the database
+function syncBallot() {
+  if (!live.vote_ends_at) { ballot = null; return; }
+  if (ballot && ballot.endsAt === live.vote_ends_at) return;
+  ballot = {
+    endsAt: live.vote_ends_at,
+    endMs: new Date(live.vote_ends_at).getTime(),
+    options: live.options || [],
+    counts: eight(live.votes), // keeps the totals if the relay restarts during a vote
+    voters: new Set(),
+    dirty: false,
+  };
+}
 
 async function refreshLive() {
   if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
   try {
-    const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1&select=*', { headers: SB_HEADERS });
+    const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1&select=*', { headers: SB_HEADERS, signal: AbortSignal.timeout(5000) });
     if (!r.ok) return;
     const rows = await r.json();
-    if (rows && rows[0]) live = rows[0];
+    if (rows && rows[0]) { live = rows[0]; syncBallot(); }
   } catch (e) { }
 }
-setInterval(refreshLive, 2000);
-refreshLive();
 
-async function patchLive(p) {
+// Returns the updated rows, or null if the save failed.
+// With onlyVote, the save happens only if that same vote is still open.
+async function patchLive(p, onlyVote) {
+  if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return null;
   p.updated_at = new Date().toISOString();
-  const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1', {
+  const filter = onlyVote ? '&vote_ends_at=eq.' + encodeURIComponent(onlyVote) : '';
+  const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1' + filter, {
     method: 'PATCH',
-    headers: Object.assign({ Prefer: 'return=minimal' }, SB_HEADERS),
+    headers: Object.assign({ Prefer: 'return=representation' }, SB_HEADERS),
     body: JSON.stringify(p),
+    signal: AbortSignal.timeout(5000),
   });
-  if (!r.ok) console.log('Live update failed:', r.status, await r.text());
+  if (!r.ok) { console.log('Live update failed:', r.status, await r.text()); return null; }
+  return r.json();
 }
 
 function voteOpen() {
-  return !!live.vote_ends_at && new Date(live.vote_ends_at).getTime() > Date.now();
+  return !!ballot && Date.now() < ballot.endMs + GRACE_MS;
+}
+
+function voteIsDue() {
+  return !!live.next_vote_at && new Date(live.next_vote_at).getTime() <= Date.now();
+}
+
+async function saveVotes() {
+  const b = ballot;
+  if (!b || !b.dirty) return;
+  b.dirty = false;
+  let rows = null;
+  try {
+    rows = await patchLive({ votes: b.counts.slice() }, b.endsAt);
+  } finally {
+    if (!rows) b.dirty = true; // try again on the next check
+  }
+}
+
+async function closeVote() {
+  const b = ballot;
+  const counts = b.counts.slice(0, b.options.length);
+  const max = Math.max(0, ...counts);
+  const top = b.options.filter((o, i) => max > 0 && counts[i] === max);
+  const winner = top[Math.floor(Math.random() * top.length)];
+  const rows = await patchLive({
+    game: winner || live.game,
+    round: (Number(live.round) || 0) + 1,
+    options: [],
+    votes: eight(),
+    vote_ends_at: null,
+    next_vote_at: new Date(Date.now() + (Number(live.interval_min) || 20) * 60000).toISOString(),
+    log: winner ? 'Vote won: ' + winner : 'No votes, same game',
+  }, b.endsAt);
+  if (!rows) return; // save failed: the vote stays here and is retried
+  ballot = null;
+  if (rows[0]) { live = rows[0]; console.log('Vote closed:', winner || 'no votes', '|', counts.join(',')); }
+}
+
+async function openVote(reason) {
+  await refreshLive();
+  if (ballot || !voteIsDue()) return;
+  const names = ALL_GAMES.filter((n) => n !== live.game).sort(() => Math.random() - 0.5).slice(0, 8);
+  const rows = await patchLive({
+    options: names,
+    votes: eight(),
+    vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
+    log: reason,
+  });
+  if (rows && rows[0]) { live = rows[0]; syncBallot(); }
+}
+
+// The main check: read the state, then save the totals or close the vote
+async function check() {
+  await refreshLive();
+  if (!ballot) return;
+  if (Date.now() >= ballot.endMs + GRACE_MS) await closeVote();
+  else await saveVotes();
+}
+function loop() {
+  serial(check).then(() => setTimeout(loop, CHECK_MS));
+}
+loop();
+
+// Read the state right now (many calls at the same moment share one read)
+let pendingRead = null;
+function readNow() {
+  if (!pendingRead) pendingRead = serial(refreshLive).then(() => { pendingRead = null; });
+  return pendingRead;
+}
+
+// A viewer won a round. The stream page normally opens a due vote after the winner card;
+// this is the backup. openVote does nothing if a vote is already open or no longer due.
+let backupTimer = null;
+function onRoundWin() {
+  if (ballot || backupTimer || !voteIsDue()) return;
+  backupTimer = setTimeout(() => {
+    backupTimer = null;
+    serial(() => openVote('Vote opened by the relay after a win'));
+  }, BACKUP_OPEN_MS);
 }
 
 function d0(v) { return v === undefined ? '-' : String(v); }
@@ -70,54 +180,6 @@ function roleLevel(d) {
   const fi = Number(u.followInfo && u.followInfo.followStatus) || 0;
   const isFollower = !!(u.isFollower || d.isFollower || fr >= 1 || fi >= 1);
   return isMod ? 4 : isSub ? 3 : isFan ? 2 : isFollower ? 1 : 0;
-}
-
-// Add one chat vote (one at a time, so two votes never overwrite each other)
-function addVote(idx) {
-  queue = queue.then(async () => {
-    await refreshLive();
-    if (!voteOpen()) return;
-    const votes = Array.isArray(live.votes) ? live.votes.slice() : [0, 0, 0, 0, 0, 0, 0, 0];
-    votes[idx] = (Number(votes[idx]) || 0) + 1;
-    await patchLive({ votes: votes });
-    live.votes = votes;
-  }).catch((e) => console.log('Vote error:', e.message));
-}
-
-// A viewer won a round: if a vote is due, wait until the winner card and leaderboard screens are
-// finished (the game then starts its next round) and open the vote at that moment.
-let pendingTimer = null;
-
-async function openVote(reason) {
-  await refreshLive();
-  if (voteOpen()) return;
-  const names = ALL_GAMES.filter((n) => n !== live.game).sort(() => Math.random() - 0.5).slice(0, 8);
-  await patchLive({
-    options: names,
-    votes: [0, 0, 0, 0, 0, 0, 0, 0],
-    vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
-    log: reason,
-  });
-}
-
-async function onRoundWin() {
-  await refreshLive();
-  if (voteOpen() || pendingTimer) return; // a vote is open, or already waiting
-  const due = live.next_vote_at && new Date(live.next_vote_at).getTime() <= Date.now();
-  if (!due) return;
-  // Safety: if the next round never reports in, open the vote anyway after 60 seconds
-  pendingTimer = setTimeout(() => {
-    pendingTimer = null;
-    openVote('Vote opened (waited 60 seconds after a win)').catch((e) => console.log('Vote open error:', e.message));
-  }, 60000);
-}
-
-// The game on the stream page started a new round (after the winner and leaderboard screens)
-async function onRoundStart() {
-  if (!pendingTimer) return;
-  clearTimeout(pendingTimer);
-  pendingTimer = null;
-  await openVote('Vote opened after the leaderboard screens');
 }
 
 // Simple page so the host (and you) can check the relay is awake
@@ -166,10 +228,6 @@ wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let m;
     try { m = JSON.parse(raw.toString()); } catch (e) { return; }
-    if (m && m.type === 'round_start') {
-      if (m.embedded === true) onRoundStart().catch((e) => console.log('Vote open error:', e.message));
-      return;
-    }
     if (!m || m.type !== 'score') return;
 
     const user = String(m.user || '').toLowerCase().slice(0, 60);
@@ -183,7 +241,7 @@ wss.on('connection', (ws) => {
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
 
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
-    if (m.win === true) onRoundWin().catch((e) => console.log('Vote open error:', e.message));
+    if (m.win === true) onRoundWin();
     saveScore(user, game, points, m.win === true).catch((e) => console.log('Save error:', e.message));
   });
 });
@@ -221,36 +279,34 @@ function startTikTok() {
     }
 
     const note = (m) => { if (DEBUG_ROLES) console.log('   ->', m, '| games connected:', wss.clients.size); };
+    const isNumber = /^[1-8]$/.test(comment);
 
-    // While a vote is open, only the numbers 1 to 8 count, and guesses are paused
-    if (voteOpen()) {
-      if (/^[1-8]$/.test(comment) && name && level >= (LEVEL[live.vote_who] || 0)) {
-        if (voteSession !== live.vote_ends_at) { voteSession = live.vote_ends_at; voted.clear(); }
+    const handle = () => {
+      // While a vote is open, only the numbers 1 to 8 count, and guesses are paused
+      if (voteOpen()) {
+        if (!isNumber) return note('dropped: a vote is open, guesses are paused');
+        if (!name || level < (LEVEL[live.vote_who] || 0)) return note('vote blocked: only "' + (live.vote_who || 'all') + '" can vote');
         const idx = Number(comment) - 1;
-        if (!voted.has(name) && idx < (live.options || []).length) {
-          voted.add(name);
-          addVote(idx);
-          note('vote counted for card ' + comment);
-        } else {
-          note('vote ignored (already voted, or no such card)');
-        }
-      } else if (/^[1-8]$/.test(comment)) {
-        note('vote blocked: only "' + (live.vote_who || 'all') + '" can vote');
-      } else {
-        note('dropped: a vote is open, guesses are paused');
+        if (ballot.voters.has(name) || idx >= ballot.options.length) return note('vote ignored (already voted, or no such card)');
+        ballot.voters.add(name);
+        ballot.counts[idx] += 1;
+        ballot.dirty = true;
+        return note('vote counted for card ' + comment);
       }
-      return;
-    }
 
-    // Who can play
-    if (level < (LEVEL[live.play_who] || 0)) {
-      note('dropped: only "' + (live.play_who || 'all') + '" can play (viewer level ' + level + ')');
-      return;
-    }
+      // Who can play
+      if (level < (LEVEL[live.play_who] || 0)) {
+        return note('dropped: only "' + (live.play_who || 'all') + '" can play (viewer level ' + level + ')');
+      }
 
-    if (user) recentCommenters.set(name, Date.now());
-    note('sent to the games: "' + comment.slice(0, 30) + '"');
-    broadcast({ user: user, comment: comment, level: level });
+      if (user) recentCommenters.set(name, Date.now());
+      note('sent to the games: "' + comment.slice(0, 30) + '"');
+      broadcast({ user: user, comment: comment, level: level });
+    };
+
+    // A number may be a vote that was opened a moment ago, so check the state first
+    if (isNumber && !ballot) readNow().then(handle);
+    else handle();
   });
 
   tiktok.on('disconnected', () => {
