@@ -120,19 +120,14 @@ async function closeVote() {
 }
 
 function pickVoteOptions(currentGame) {
-  const featured = ['Word Climb', 'Word Stack'].filter((name) => name !== currentGame);
-  const others = ALL_GAMES.filter((name) => name !== currentGame && !featured.includes(name));
-  for (let i = others.length - 1; i > 0; i--) {
+  const names = ALL_GAMES.filter((name) => name !== currentGame);
+  for (let i = names.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    const name = others[i];
-    others[i] = others[j];
-    others[j] = name;
+    const name = names[i];
+    names[i] = names[j];
+    names[j] = name;
   }
-  const options = others.slice(0, 8 - featured.length);
-  for (const name of featured) {
-    options.splice(Math.floor(Math.random() * (options.length + 1)), 0, name);
-  }
-  return options;
+  return names.slice(0, 8);
 }
 
 async function openVote(reason) {
