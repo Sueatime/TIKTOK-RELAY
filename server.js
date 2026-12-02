@@ -119,12 +119,27 @@ async function closeVote() {
   if (rows[0]) { live = rows[0]; console.log('Vote closed:', winner || 'no votes', '|', counts.join(',')); }
 }
 
+function pickVoteOptions(currentGame) {
+  const featured = ['Word Climb', 'Word Stack'].filter((name) => name !== currentGame);
+  const others = ALL_GAMES.filter((name) => name !== currentGame && !featured.includes(name));
+  for (let i = others.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const name = others[i];
+    others[i] = others[j];
+    others[j] = name;
+  }
+  const options = others.slice(0, 8 - featured.length);
+  for (const name of featured) {
+    options.splice(Math.floor(Math.random() * (options.length + 1)), 0, name);
+  }
+  return options;
+}
+
 async function openVote(reason) {
   await refreshLive();
   if (ballot || !voteIsDue()) return;
-  const names = ALL_GAMES.filter((n) => n !== live.game).sort(() => Math.random() - 0.5).slice(0, 8);
   const rows = await patchLive({
-    options: names,
+    options: pickVoteOptions(live.game),
     votes: eight(),
     vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
     log: reason,
