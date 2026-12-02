@@ -18,7 +18,7 @@ const recentCommenters = new Map(); // viewer name -> time of last comment
 // ---------- Live stream controls (read from the live_state table) ----------
 const DEBUG_ROLES = process.env.DEBUG_ROLES === '1'; // set to 1 on Render to see viewer roles in the logs
 const LEVEL = { all: 0, follow: 1, fan: 2, sub: 3, mod: 4 }; // who can play / vote
-const ALL_GAMES = ['Color Shuffle', 'Color Spell', 'Emoji Words', 'Guess the Country', 'Guess the Picture', 'Icon Spell', 'Letter Order', 'Number Code', 'Secret Word', 'Spot the Difference', 'Survey Says', 'Word Between', 'Word Blur', 'Word Border', 'Word Chain', 'Word Clues', 'Word Compare', 'Word Counts', 'Word Gap', 'Word Graph', 'Word Jumble', 'Word Overlap', 'Word Pixels', 'Word Related', 'Word Search', 'Word Shift', 'Word Symbol', 'Word Tangle', 'Word Thread', 'Word Trail', 'Word Trick'];
+const ALL_GAMES = ['Color Shuffle', 'Color Spell', 'Emoji Words', 'Guess the Country', 'Guess the Picture', 'Icon Spell', 'Letter Order', 'Number Code', 'Secret Word', 'Spot the Difference', 'Survey Says', 'Word Between', 'Word Blur', 'Word Border', 'Word Chain', 'Word Climb', 'Word Clues', 'Word Compare', 'Word Counts', 'Word Gap', 'Word Graph', 'Word Jumble', 'Word Overlap', 'Word Pixels', 'Word Related', 'Word Search', 'Word Shift', 'Word Stack', 'Word Symbol', 'Word Tangle', 'Word Thread', 'Word Trail', 'Word Trick'];
 const SB_HEADERS = { 'Content-Type': 'application/json', apikey: SUPABASE_SECRET_KEY };
 
 const CHECK_MS = 1000;        // how often the relay reads the state and saves the vote totals
@@ -235,7 +235,8 @@ wss.on('connection', (ws) => {
     const points = m.points;
 
     if (!user || !game) return;
-    if (!Number.isInteger(points) || points < 1 || points > MAX_POINTS) return;
+    if (!Number.isInteger(points) || points < 0 || points > MAX_POINTS) return;
+    if (points === 0 && m.win !== true) return; // 0 points is only allowed for the extra win
 
     const last = recentCommenters.get(user);
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
