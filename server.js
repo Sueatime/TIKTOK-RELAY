@@ -135,16 +135,19 @@ function pickVoteOptions(currentGame) {
   return names.slice(0, 8);
 }
 
-async function openVote(game, round) {
+async function openVote(game, round, expiresAt = Infinity) {
   await refreshLive();
-  if (live.game !== game || live.round !== round || ballot || !voteIsDue()) return;
+  if (Date.now() >= expiresAt || live.game !== game || live.round !== round) return false;
+  if (ballot) return true;
+  if (!voteIsDue()) return false;
   const rows = await patchLive({
     options: pickVoteOptions(live.game),
     votes: eight(),
     vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
     log: 'Vote opened by the relay after ' + game + ' (round ' + round + ')',
   });
-  if (rows && rows[0]) { live = rows[0]; syncBallot(); }
+  if (rows && rows[0]) { live = rows[0]; syncBallot(); return true; }
+  return null;
 }
 
 // The main check: read the state, then save the totals or close the vote
@@ -179,6 +182,10 @@ function onRoundWin(game) {
     serial(() => openVote(game, round));
   }, BACKUP_OPEN_MS);
   pendingVote = { game, round, timer };
+}
+
+function isEliminationGame(game) {
+  return game === 'Spelling Bee' || game === 'Word Knockout';
 }
 
 function d0(v) { return v === undefined ? '-' : String(v); }
@@ -247,7 +254,26 @@ wss.on('connection', (ws) => {
   ws.on('message', (raw) => {
     let m;
     try { m = JSON.parse(raw.toString()); } catch (e) { return; }
-    if (!m || m.type !== 'score') return;
+    if (!m) return;
+    if (m.type === 'session_end') {
+      if (!isEliminationGame(m.game) || !Number.isInteger(m.liveRound)) return;
+      const participants = Array.isArray(m.players) ? m.players.slice(0, 20) : [];
+      const hasRecentPlayer = participants.some((name) => {
+        const last = typeof name === 'string' && recentCommenters.get(name.toLowerCase().slice(0, 60));
+        return last && Date.now() - last <= RECENT_MS;
+      });
+      // A completed session requests its vote while the game holds its final standings.
+      const expiresAt = Date.now() + 10000;
+      serial(async () => {
+        let opened = null;
+        try { if (hasRecentPlayer) opened = await openVote(m.game, m.liveRound, expiresAt); }
+        finally {
+          if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'session_vote', requestId: m.requestId, opened }));
+        }
+      });
+      return;
+    }
+    if (m.type !== 'score') return;
 
     const user = String(m.user || '').toLowerCase().slice(0, 60);
     const game = String(m.game || '').slice(0, 60);
@@ -261,13 +287,9 @@ wss.on('connection', (ws) => {
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
 
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
-    // A word win never ends an elimination game. Only the live stream's
-    // first-place bonus can schedule the backup, even with older clients.
-    const elimination = game === 'Spelling Bee' || game === 'Word Knockout';
-    const roundEnd = elimination
-      ? m.roundEnd === true && m.win === false && m.liveRound === live.round
-      : m.win === true;
-    if (roundEnd) onRoundWin(game);
+    // Elimination scores (including podium bonuses) never schedule votes.
+    // Ordinary games still use their win as the relay's backup trigger.
+    if (!isEliminationGame(game) && m.win === true && (m.liveRound == null || m.liveRound === live.round)) onRoundWin(game);
     saveScore(user, game, points, m.win === true).catch((e) => console.log('Save error:', e.message));
   });
 });
