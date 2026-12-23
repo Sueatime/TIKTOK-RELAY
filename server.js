@@ -18,7 +18,7 @@ const recentCommenters = new Map(); // viewer name -> time of last comment
 // ---------- Live stream controls (read from the live_state table) ----------
 const DEBUG_ROLES = process.env.DEBUG_ROLES === '1'; // set to 1 on Render to see viewer roles in the logs
 const LEVEL = { all: 0, follow: 1, fan: 2, sub: 3, mod: 4 }; // who can play / vote
-const ALL_GAMES = ['Color Shuffle', 'Color Spell', 'Emoji Words', 'Guess the Country', 'Guess the Picture', 'Icon Spell', 'Letter Order', 'Number Code', 'Secret Word', 'Spelling Bee', 'Spot the Difference', 'Survey Says', 'Word Between', 'Word Blur', 'Word Border', 'Word Chain', 'Word Climb', 'Word Clues', 'Word Compare', 'Word Counts', 'Word Gap', 'Word Graph', 'Word Jumble', 'Word Overlap', 'Word Pixels', 'Word Related', 'Word Search', 'Word Shift', 'Word Stack', 'Word Symbol', 'Word Tangle', 'Word Thread', 'Word Trail', 'Word Trick'];
+const ALL_GAMES = ['Color Shuffle', 'Color Spell', 'Emoji Words', 'Guess the Country', 'Guess the Picture', 'Icon Spell', 'Letter Order', 'Number Code', 'Secret Word', 'Spelling Bee', 'Spot the Difference', 'Survey Says', 'Word Between', 'Word Blur', 'Word Border', 'Word Chain', 'Word Climb', 'Word Clues', 'Word Compare', 'Word Counts', 'Word Gap', 'Word Graph', 'Word Jumble', 'Word Knockout', 'Word Overlap', 'Word Pixels', 'Word Related', 'Word Search', 'Word Shift', 'Word Stack', 'Word Symbol', 'Word Tangle', 'Word Thread', 'Word Trail', 'Word Trick'];
 const SB_HEADERS = { 'Content-Type': 'application/json', apikey: SUPABASE_SECRET_KEY };
 
 const CHECK_MS = 1000;        // how often the relay reads the state and saves the vote totals
@@ -252,8 +252,8 @@ wss.on('connection', (ws) => {
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
 
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
-    // Spelling Bee awards a win per word, but only the final podium opens voting.
-    const roundEnd = game === 'Spelling Bee' ? (m.roundEnd ?? m.win) : m.win;
+    // Elimination games award wins per word. Only the final podium opens voting.
+    const roundEnd = game === 'Spelling Bee' || game === 'Word Knockout' ? (m.roundEnd ?? m.win) : m.win;
     if (roundEnd === true) onRoundWin();
     saveScore(user, game, points, m.win === true).catch((e) => console.log('Save error:', e.message));
   });
