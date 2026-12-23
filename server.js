@@ -64,11 +64,16 @@ async function refreshLive() {
 }
 
 // Returns the updated rows, or null if the save failed.
-// With onlyVote, the save happens only if that same vote is still open.
+// Update the same ballot, or open one only if the host hasn't switched
+// games, rescheduled the vote or opened a ballot since the last read.
 async function patchLive(p, onlyVote) {
   if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return null;
   p.updated_at = new Date().toISOString();
-  const filter = onlyVote ? '&vote_ends_at=eq.' + encodeURIComponent(onlyVote) : '';
+  const filter = onlyVote
+    ? '&vote_ends_at=eq.' + encodeURIComponent(onlyVote)
+    : '&game=eq.' + encodeURIComponent(live.game) + '&round=eq.' + encodeURIComponent(live.round)
+      + '&next_vote_at=eq.' + encodeURIComponent(live.next_vote_at)
+      + '&vote_ends_at=' + (live.vote_ends_at === '' ? 'eq.' : 'is.null');
   const r = await fetch(SUPABASE_URL + '/rest/v1/live_state?id=eq.1' + filter, {
     method: 'PATCH',
     headers: Object.assign({ Prefer: 'return=representation' }, SB_HEADERS),
@@ -130,14 +135,14 @@ function pickVoteOptions(currentGame) {
   return names.slice(0, 8);
 }
 
-async function openVote(reason) {
+async function openVote(game, round) {
   await refreshLive();
-  if (ballot || !voteIsDue()) return;
+  if (live.game !== game || live.round !== round || ballot || !voteIsDue()) return;
   const rows = await patchLive({
     options: pickVoteOptions(live.game),
     votes: eight(),
     vote_ends_at: new Date(Date.now() + (Number(live.vote_secs) || 35) * 1000).toISOString(),
-    log: reason,
+    log: 'Vote opened by the relay after ' + game + ' (round ' + round + ')',
   });
   if (rows && rows[0]) { live = rows[0]; syncBallot(); }
 }
@@ -163,13 +168,17 @@ function readNow() {
 
 // A viewer won a round. The stream page normally opens a due vote after the winner card;
 // this is the backup. openVote does nothing if a vote is already open or no longer due.
-let backupTimer = null;
-function onRoundWin() {
-  if (ballot || backupTimer || !voteIsDue()) return;
-  backupTimer = setTimeout(() => {
-    backupTimer = null;
-    serial(() => openVote('Vote opened by the relay after a win'));
+let pendingVote = null;
+function onRoundWin(game) {
+  if (game !== live.game || ballot || !voteIsDue()) return;
+  const round = live.round;
+  if (pendingVote?.game === game && pendingVote.round === round) return;
+  if (pendingVote) clearTimeout(pendingVote.timer);
+  const timer = setTimeout(() => {
+    pendingVote = null;
+    serial(() => openVote(game, round));
   }, BACKUP_OPEN_MS);
+  pendingVote = { game, round, timer };
 }
 
 function d0(v) { return v === undefined ? '-' : String(v); }
@@ -252,9 +261,13 @@ wss.on('connection', (ws) => {
     if (!last || Date.now() - last > RECENT_MS) return; // not a real recent commenter
 
     if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) return;
-    // Elimination games award wins per word. Only the final podium opens voting.
-    const roundEnd = game === 'Spelling Bee' || game === 'Word Knockout' ? (m.roundEnd ?? m.win) : m.win;
-    if (roundEnd === true) onRoundWin();
+    // A word win never ends an elimination game. Only the live stream's
+    // first-place bonus can schedule the backup, even with older clients.
+    const elimination = game === 'Spelling Bee' || game === 'Word Knockout';
+    const roundEnd = elimination
+      ? m.roundEnd === true && m.win === false && m.liveRound === live.round
+      : m.win === true;
+    if (roundEnd) onRoundWin(game);
     saveScore(user, game, points, m.win === true).catch((e) => console.log('Save error:', e.message));
   });
 });
